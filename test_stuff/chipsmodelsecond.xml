@@ -1,0 +1,90 @@
+<mujoco model="flex">
+    <include file="mjx_scene.xml"/>
+    <option timestep="0.002" integrator="implicitfast"
+            solver="Newton" cone="elliptic" impratio="5" noslip_iterations="20"/>
+    <asset>
+      <texture type="skybox" builtin="gradient" rgb1=".3 .5 .7" rgb2="0 0 0" width="512" height="512"/>
+      <texture name="chips_tex" type="2d" file="assets/tex.png"/>
+      <material name="chips_mat" texture="chips_tex" specular="0.5" shininess="0.5"/>
+    </asset>
+
+    <visual>
+      <scale contactwidth="20" contactheight="10" jointlength="30" jointwidth="1"/>
+      <map force="0.1" zfar="30"/>
+      <rgba haze="0.15 0.25 0.35 1"/>
+      <quality shadowsize="1024"/>
+      <global offwidth="800" offheight="800"/>
+    </visual>
+
+    <worldbody>
+      <body name="table" pos="0.5 0.5 0.4">
+        <geom name="table_top"
+              type="box"
+              size="0.4 0.25 0.02"
+              rgba="0.55 0.35 0.2 1"
+              friction="1.2 0.8 0.5"
+              condim="3"/>
+
+        <!-- target zone marker (visual only, no contact) -->
+        <site name="target_zone"
+              pos="0 0 0.05"
+              size="0.10 0.10 0.001"
+              type="cylinder"
+              rgba="0.2 0.8 0.2 0.3"/>
+
+        <!-- optional legs -->
+        <geom name="table_leg1" type="box" size="0.02 0.02 0.2"
+              pos="0.35 0.2 -0.2" rgba="0.3 0.2 0.1 1"/>
+        <geom name="table_leg2" type="box" size="0.02 0.02 0.2"
+              pos="-0.35 0.2 -0.2" rgba="0.3 0.2 0.1 1"/>
+        <geom name="table_leg3" type="box" size="0.02 0.02 0.2"
+              pos="0.35 -0.2 -0.2" rgba="0.3 0.2 0.1 1"/>
+        <geom name="table_leg4" type="box" size="0.02 0.02 0.2"
+              pos="-0.35 -0.2 -0.2" rgba="0.3 0.2 0.1 1"/>
+    </body>
+
+      <body name="pack" pos="0.3 0 0" quat="0 1 0  0">
+        <freejoint/>
+        <inertial pos="0 0 0" mass="10" diaginertia="0.01 0.01 0.01"/>
+        <flexcomp
+        name="pack"
+        type="mesh"
+        file="chips-pack-scaled-down.obj"
+        material="chips_mat"
+        radius="0.006"
+        mass="1"
+        dim="3"
+        origin="0 0 0"
+        >
+          <elasticity young="1e3" poisson="0.35" damping="0.05"/>
+          <edge equality="true" damping="0.05"/>
+          <contact internal="true" selfcollide="bvh" friction="1.0 0.1 0.05" condim="3" contype="1" margin="0.002" gap="0"/>
+        </flexcomp>
+      </body>
+    </worldbody>
+
+    <!--
+    Touch sensors on the finger pads.
+
+    NOTE: the sites these sensors reference must exist on the finger pads
+    in mjx_panda.xml.  If you have not added them yet, add the following two
+    site lines inside the corresponding finger bodies (left_finger, right_finger):
+
+        <site name="left_pad_site"  pos="0 0.0076 0.04525" size="0.005"/>
+        <site name="right_pad_site" pos="0 0.0076 0.04525" size="0.005"/>
+
+    The position matches the centre of the existing fingertip_pad_collision_4 box.
+    -->
+    <sensor>
+      <touch name="left_pad_touch"  site="left_pad_site"/>
+      <touch name="right_pad_touch" site="right_pad_site"/>
+    </sensor>
+
+    <keyframe>
+      <!-- qpos: 7 arm joints | 2 finger joints | freejoint: xyz + quaternion (wxyz) -->
+      <key name="home"
+           qpos="0 0 0 -1.57079 0 1.57079 -0.7853  0.04 0.04  0.3 0  0.08"
+           ctrl="0 0 0 -1.57079 0 1.57079 -0.7853 0.04"/>
+    </keyframe>
+
+  </mujoco>

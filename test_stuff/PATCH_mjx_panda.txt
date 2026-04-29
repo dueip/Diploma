@@ -1,0 +1,66 @@
+"""
+PATCH for mjx_panda.xml — add touch-sensor sites to finger pads
+================================================================
+
+This is *not* a runnable script.  It documents the two lines you need to add
+to your existing `mjx_panda.xml` so that `chipsmodel.xml` (the version with
+`<sensor><touch>` tags) compiles.
+
+Why both files have to change
+-----------------------------
+The touch sensors live in `chipsmodel.xml` because that is the top-level
+model file we run.  But touch sensors must reference *sites* — geometric
+markers that live on bodies.  Those bodies (left_finger, right_finger) are
+defined in `mjx_panda.xml`.  So we need to add the sites in mjx_panda.xml
+*and* the sensors in chipsmodel.xml.
+
+WHERE to add the lines
+----------------------
+Open `mjx_panda.xml` and find the two <body> tags for the fingers
+(roughly lines 223 and 234 of the file you sent me).  Inside each body,
+right after the <joint> and the existing <geom>s, add a <site>:
+
+    <body name="left_finger" pos="0 0 0.0584">
+      <inertial mass="0.015" pos="0 0 0" diaginertia="2.375e-6 2.375e-6 7.5e-7"/>
+      <joint name="finger_joint1" class="finger" damping="10"/>
+      <geom mesh="finger_0" material="off_white" class="visual"/>
+      <geom mesh="finger_1" material="black" class="visual"/>
+      <geom mesh="finger_0" class="collision"/>
+      <geom class="fingertip_pad_collision_1"/>
+      <geom class="fingertip_pad_collision_2"/>
+      <geom class="fingertip_pad_collision_3"/>
+      <geom name="left_finger_pad" class="fingertip_pad_collision_4"/>
+      <site name="left_pad_site" pos="0 0.0076 0.04525" size="0.005"/>   <!-- ADD THIS LINE -->
+    </body>
+
+    <body name="right_finger" pos="0 0 0.0584" quat="0 0 0 1">
+      <inertial mass="0.015" pos="0 0 0" diaginertia="2.375e-6 2.375e-6 7.5e-7"/>
+      <joint name="finger_joint2" class="finger" damping="10"/>
+      <geom mesh="finger_0" material="off_white" class="visual"/>
+      <geom mesh="finger_1" material="black" class="visual"/>
+      <geom mesh="finger_0" class="collision"/>
+      <geom class="fingertip_pad_collision_1"/>
+      <geom class="fingertip_pad_collision_2"/>
+      <geom class="fingertip_pad_collision_3"/>
+      <geom name="right_finger_pad" class="fingertip_pad_collision_4"/>
+      <site name="right_pad_site" pos="0 0.0076 0.04525" size="0.005"/>  <!-- ADD THIS LINE -->
+    </body>
+
+The `pos` value `(0, 0.0076, 0.04525)` matches the centre of the existing
+fingertip_pad_collision_4 box (see line 32 of mjx_panda.xml).
+
+Touch sensors integrate normal contact pressure over a sphere centred at
+their site, with the sphere's radius taken from `size`.
+
+Optional: skip this entirely
+----------------------------
+The Python code (`force_sensing.py`) automatically falls back to manual
+contact-force aggregation through `mj_contactForce` if the touch sensors are
+absent.  Adding them is recommended (slightly faster, integrates noise) but
+not required.
+
+If you want to skip the patch:
+* leave `mjx_panda.xml` untouched;
+* remove the <sensor> block from `chipsmodel.xml` (or just don't switch over
+  to the new chipsmodel.xml at all — the Python code works with the original).
+"""
