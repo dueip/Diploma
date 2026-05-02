@@ -146,7 +146,9 @@ class PickAndPlaceTask:
 
     def _bag_top(self):
         verts = self.data.flexvert_xpos
-        return verts[verts[:, 2].argmax()].copy()
+        center = verts.mean(axis=0).copy()
+        center[2] = verts[:, 2].max()
+        return center
 
     def _table_top_z(self):
         pos = self.data.geom_xpos[self.table_id]

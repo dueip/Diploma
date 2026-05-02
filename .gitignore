@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Logs and run outputs
+test_stuff/logs/
+logs/
+*.csv
+*.json
+MUJOCO_LOG.TXT
+
+# OS / editor
+.DS_Store
+__MACOSX/
+Thumbs.db
+.vscode/
+.idea/
+
+# Large binary / mesh artifacts
+fTetWild/
+*.stl
+*.ply
+
+# MuJoCo compiled cache
+*.mjb
