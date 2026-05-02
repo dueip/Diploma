@@ -73,7 +73,7 @@ class ExperimentConfig:
 
     # --- grasp pose selection ---
     grasp_planner: str = "pca"         # 'pca' (PCA-heuristic) | 'top' (legacy argmax-z)
-    hover_offset_z: float = -0.0005      # vertical offset above object centroid (m)
+    hover_offset_z: float = -0.01      # vertical offset above object centroid (m)
 
     # --- RL action space (for diagnostic / curriculum use) ---
     action_mode: str = "full"          # 'full' | 'lift' | 'force_only'

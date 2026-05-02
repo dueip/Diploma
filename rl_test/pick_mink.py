@@ -69,7 +69,7 @@ from success_checker import SuccessChecker, SuccessConfig
 
 # Path to the model XML used when no --asset / --config is supplied.
 # Kept for backwards compatibility with the original direct-XML invocation.
-_XML_DEFAULT = "../mink/examples/franka_emika_panda/apple.xml"
+_XML_DEFAULT = "mink/examples/franka_emika_panda/chipsmodel.xml"
 
 SLEEP_DT = 0.000001
 IK_DT = 0.01
@@ -121,14 +121,24 @@ class ArmIKController:
 
 class PickAndPlaceTask:
     """
-    Same phase order as the original:
-        APPROACH → GRIP → LIFT → MOVE → LOWER → RELEASE → RETREAT
+    Phase order:
+        APPROACH → DESCEND → GRIP → LIFT → MOVE → LOWER → RELEASE → RETREAT
+
+    Compared to the original (which went APPROACH → GRIP directly), a
+    dedicated DESCEND phase was added between hovering and closing the
+    fingers.  This is essential for objects that lie flat on the table:
+    if the EE flies straight to the grasp height with the fingers open,
+    the pads can hit the table top or push down through the object's
+    upper face before the gripper has a chance to close laterally.
+    Splitting hover from descend lets the EE come down slowly and
+    settle on the side of the object instead.
 
     The GRIP phase delegates to the gripper controller (force or position
     based) and exits when the controller reports it is settled.
     """
 
     APPROACH = "approach"
+    DESCEND = "descend"
     GRIP = "grip"
     LIFT = "lift"
     MOVE = "move"
@@ -138,7 +148,7 @@ class PickAndPlaceTask:
 
     def __init__(self, arm: ArmIKController, gripper, force_sensor: GripForceSensor,
                  model, data, table_geom_name="table_top", lift_z=LIFT_Z,
-                 planner=None, hover_offset_z: float = 0.06):
+                 planner=None):
         self.arm = arm
         self.gripper = gripper
         self.force_sensor = force_sensor
@@ -148,44 +158,86 @@ class PickAndPlaceTask:
         self.lift_z = lift_z
         self.phase = self.APPROACH
         self.planner = planner
-        self.hover_offset_z = hover_offset_z
-        self._lower_settle_count = 0
 
         # Default carry orientation; updated by the planner in phase_approach.
         self.R_carry = (mink.SO3.from_y_radians(np.pi)
                         @ mink.SO3.from_z_radians(np.pi / 2))
-        self.planned_target = None      # set on first APPROACH call
-        self._planned_pose = None       # full GraspPose for logging
+        # Target positions for the two-stage approach.  Both are populated
+        # by _ensure_plan() the first time we enter APPROACH.
+        self.hover_target = None      # high-altitude pre-grasp pose
+        self.grasp_target = None      # actual grasp height
+        self._planned_pose = None     # full GraspPose for logging
+        # Backwards-compat alias used by older code paths
+        self.planned_target = None
+
+        # Simple iteration limit on DESCEND so we don't get stuck if the
+        # IK can't reach (e.g. table collision).
+        self._descend_steps = 0
+        self._descend_max_steps = 800
 
     # -- helpers ------------------------------------------------------------
 
     def _bag_top(self):
         verts = self.data.flexvert_xpos
-        center = verts.mean(axis=0).copy()
-        center[2] = verts[:, 2].max()
-        return center
+        return verts[verts[:, 2].argmax()].copy()
+
     def _flex_vertices(self):
         # Read all flex vertices for this scene's single flex.
         return self.data.flexvert_xpos.copy()
 
     def _ensure_plan(self):
         """Lazy: plan the grasp the first time we enter APPROACH."""
-        if self.planned_target is not None:
+        if self.hover_target is not None:
             return
         if self.planner is not None:
             verts = self._flex_vertices()
             pose = self.planner.plan(verts)
-            self.planned_target = pose.position.copy()
+            self.grasp_target = np.asarray(pose.position).copy()
+            # GraspPose.hover_position is set by __post_init__ even for legacy
+            # callers, so this is always safe.
+            self.hover_target = np.asarray(pose.hover_position).copy()
             self.R_carry = pose.rotation
             self._planned_pose = pose
+            self.planned_target = self.grasp_target  # backwards-compat
+            obj_h = getattr(pose, "object_height", 0.05)
             print(f"[plan] yaw={np.degrees(pose.yaw):+.1f}°  "
                   f"width={pose.width_estimate*1000:.1f}mm  "
+                  f"obj_h={obj_h*1000:.1f}mm  "
+                  f"hover_z={self.hover_target[2]:.3f}m  "
+                  f"grasp_z={self.grasp_target[2]:.3f}m  "
                   f"confidence={pose.confidence:.2f}")
         else:
-            # Legacy: argmax-z, fixed R_carry.
-            target = self._bag_top()
-            target[2] += self.hover_offset_z
-            self.planned_target = target
+            # Legacy: top-vertex approach with auto-yaw.
+            verts = self._flex_vertices()
+            # Bounding-box centre in XY: robust to uneven vertex density.
+            verts_min = verts.min(axis=0)
+            verts_max = verts.max(axis=0)
+            center_xy = (verts_min[:2] + verts_max[:2]) / 2.0
+            obj_top_z = float(verts_max[2])
+            grasp_z = float(verts.mean(axis=0)[2]) + 0.015
+
+            # Compute the yaw that aligns the fingers with the bag's short
+            # horizontal axis — same logic as PCAGraspPlanner.  The fixed
+            # R_carry (π/2 yaw) was correct for the upright bag but is
+            # wrong when the bag lies flat at a different rotation.
+            try:
+                centered = verts - verts.mean(axis=0)
+                _, _, vh = np.linalg.svd(centered, full_matrices=False)
+                yaw = np.pi / 2  # fallback
+                for axis in [vh[2], vh[1], vh[0]]:  # short → long
+                    xy = np.array([axis[0], axis[1], 0.0])
+                    n = float(np.linalg.norm(xy))
+                    if n >= 0.3:
+                        yaw = float(np.arctan2(xy[1] / n, xy[0] / n))
+                        break
+            except Exception:
+                yaw = np.pi / 2
+            self.R_carry = (mink.SO3.from_y_radians(np.pi)
+                            @ mink.SO3.from_z_radians(yaw + np.pi / 2.0))
+
+            self.grasp_target = np.array([center_xy[0], center_xy[1], grasp_z])
+            self.hover_target = np.array([center_xy[0], center_xy[1], obj_top_z + 0.08])
+            self.planned_target = self.grasp_target.copy()
 
     def _table_top_z(self):
         pos = self.data.geom_xpos[self.table_id]
@@ -201,20 +253,71 @@ class PickAndPlaceTask:
     # -- phases -------------------------------------------------------------
 
     def phase_approach(self):
+        """Fly the gripper to the high hover point above the object.
+
+        Gripper is open and stationary in width; we just move XYZ.
+        """
         self._ensure_plan()
         ee = self.arm.ee_pos
-        target = self.planned_target
+        target = self.hover_target
         self.arm.move_to(target, self.R_carry)
-        if np.linalg.norm(ee - target) < 0.07:
-            return self.GRIP
+        if np.linalg.norm(ee - target) < 0.04:
+            self._descend_steps = 0
+            return self.DESCEND
         return self.APPROACH
+
+    # Steps to hold position at the start of DESCEND before moving or
+    # checking force.  Lets approach-phase oscillations die out so the
+    # force gate doesn't fire on vibration artefacts.
+    _DESCEND_SETTLE = 80   # 80 × 0.002 s = 0.16 s
+
+    def phase_descend(self):
+        """Slowly lower the (still-open) gripper to the grasp height.
+
+        We move only along Z, using the current XY of the EE so any small
+        drift from APPROACH gets preserved.  Gripper stays open during
+        this phase — actual closure begins in GRIP.
+
+        The descent stops as soon as the finger pads register contact
+        (measured force > 0.3 N).  This self-calibrates the grasp height
+        to wherever the object surface actually is, which is essential for
+        flat objects where the planned grasp_z may sit slightly inside the
+        object's height range.
+
+        If we time out without converging, fall through to GRIP anyway:
+        it is better to start closing slightly above the optimal height
+        than to stall here forever.
+        """
+        self._descend_steps += 1
+
+        # Settle window: hold hover position and ignore force so that any
+        # residual arm velocity from APPROACH has time to dissipate.
+        if self._descend_steps <= self._DESCEND_SETTLE:
+            ee = self.arm.ee_pos
+            self.arm.move_to(np.array([ee[0], ee[1], ee[2]]), self.R_carry)
+            return self.DESCEND
+
+        # Early-exit: pads touched something — grip from right here.
+        if self._measured_force() > 0.3:
+            return self.GRIP
+
+        ee = self.arm.ee_pos
+        # Hold XY at the planned grasp XY, drive Z down to grasp_z.
+        target = np.array([self.grasp_target[0],
+                           self.grasp_target[1],
+                           self.grasp_target[2]])
+        self.arm.move_to(target, self.R_carry)
+        z_err = abs(ee[2] - self.grasp_target[2])
+        if z_err < 0.005 or self._descend_steps >= self._descend_max_steps:
+            return self.GRIP
+        return self.DESCEND
 
     def phase_grip(self):
         # Drive the gripper one step toward target force.
         f = self._measured_force()
         self.gripper.update(f)
         if self.gripper.is_settled(f):
-            self.arm.set_gain(0.5)
+            self.arm.set_gain(0.15)  # slow lift to reduce inertial crush
             return self.LIFT
         return self.GRIP
 
@@ -222,13 +325,27 @@ class PickAndPlaceTask:
         # Keep regulating force during lift to prevent slip.
         self.gripper.update(self._measured_force())
         ee = self.arm.ee_pos
-        target = np.array([ee[0], ee[1], self.lift_z])
+        # Use fixed grasp XY — tracking current ee[0]/ee[1] amplifies the
+        # natural X-drift that occurs as the arm extends upward, causing
+        # oscillation that spikes local strain and crushes the bag.
+        target = np.array([self.grasp_target[0], self.grasp_target[1], self.lift_z])
+        # Pre-decelerate over the last 20 cm.  At gain=0.01 the IK commands
+        # ~1 m/s at 20 cm out and exponentially decays to ~0.1 m/s at 2 cm
+        # out, so the arm enters MOVE at near-zero vertical velocity.
+        if ee[2] >= self.lift_z - 0.20 and self.arm.task.gain > 0.012:
+            self.arm.set_gain(0.01)
         self.arm.move_to(target, self.R_carry)
-        if ee[2] >= self.lift_z - 0.05:
+        if ee[2] >= self.lift_z - 0.02:
             return self.MOVE
         return self.LIFT
 
     def phase_move(self):
+        # Restore a reasonable gain for horizontal travel.  The pre-decel
+        # left it at 0.01 (too slow for 30+ cm of XY movement — causes the
+        # arm to sweep through configurations where the bag hits the robot
+        # body).  0.3 is fast enough to be smooth without oscillating.
+        if self.arm.task.gain < 0.2:
+            self.arm.set_gain(0.3)
         self.gripper.update(self._measured_force())
         ee = self.arm.ee_pos
         xy = self._table_xy()
@@ -247,15 +364,8 @@ class PickAndPlaceTask:
         target_z = (table_top + 0.02) - (bag_bot - ee[2])
         target = np.array([xy[0], xy[1], target_z])
         self.arm.move_to(target, self.R_carry)
-        # Gate on the bag actually being near the table surface, not on
-        # arm IK convergence — the arm can reach its target while the bag
-        # is still swinging above the table.
-        if (bag_bot - table_top) < 0.04:
-            self._lower_settle_count += 1
-            if self._lower_settle_count >= 100:
-                return self.RELEASE
-        else:
-            self._lower_settle_count = 0
+        if np.linalg.norm(ee - target) < 0.05:
+            return self.RELEASE
         return self.LOWER
 
     def phase_release(self):
@@ -272,6 +382,7 @@ class PickAndPlaceTask:
 
     _DISPATCH = {
         APPROACH: phase_approach,
+        DESCEND: phase_descend,
         GRIP: phase_grip,
         LIFT: phase_lift,
         MOVE: phase_move,
@@ -424,17 +535,13 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
         metrics.  Used by the GUI dashboard to update its widgets without
         having to scrape stdout.
     """
-    asset = get_asset(cfg.asset_key)
-
-    # Clamp target force to the asset's known safe limit.
-    if cfg.controller == "force" and cfg.target_force > asset.max_safe_force:
-        print(f"[warn] target_force={cfg.target_force:.1f}N exceeds "
-              f"max_safe_force={asset.max_safe_force:.1f}N for '{cfg.asset_key}'; "
-              f"clamping.")
-        cfg.target_force = asset.max_safe_force
-
     print(f"[run] {cfg.run_id}  asset={cfg.asset_key}  "
           f"controller={cfg.controller}  F*={cfg.target_force}")
+
+    # Resolve the scene XML: either build it from the catalogue, or fall
+    # back to the original direct file if the requested asset doesn't have
+    # a matching mesh on disk.
+    asset = get_asset(cfg.asset_key)
     try:
         xml_path = build_scene_xml(asset, overrides=cfg.asset_overrides)
     except Exception as exc:  # noqa: BLE001
@@ -497,9 +604,15 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
         target_force_setpoint=(cfg.target_force if cfg.controller == "force" else None),
     )
 
-    # Choose grasp planner
+    # Choose grasp planner.  The finger offset above centroid comes from the
+    # asset, since it depends on the object's typical thickness and shape.
     if cfg.grasp_planner == "pca":
-        planner_obj = PCAGraspPlanner(hover_offset_z=cfg.hover_offset_z)
+        planner_obj = PCAGraspPlanner(
+            hover_offset_z=cfg.hover_offset_z,
+            finger_offset_above_centroid=getattr(
+                asset, "finger_offset_above_centroid", 0.015
+            ),
+        )
     elif cfg.grasp_planner == "antipodal":
         from antipodal_planner import AntipodalGraspPlanner, AntipodalParams
         planner_obj = AntipodalGraspPlanner(
@@ -511,7 +624,6 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
     task = PickAndPlaceTask(
         arm, gripper, force_sensor, model, data, "table_top",
         planner=planner_obj,
-        hover_offset_z=cfg.hover_offset_z,
     )
 
     # Reset
@@ -520,6 +632,11 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
         randomizer.randomize(data)
     mujoco.mj_forward(model, data)
     configuration.update_from_keyframe("home")
+    # Let the bag fall and settle on the table before capturing the rest
+    # state.  Without this, reset() snapshots the "floating" initial pose
+    # and the monitor starts near the crush threshold before any contact.
+    for _ in range(500):
+        mujoco.mj_step(model, data)
     compression.reset(data)
     success.reset()
 
@@ -602,13 +719,16 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
             except Exception as exc:  # noqa: BLE001
                 print(f"[on_step] callback error: {exc}")
 
-        if step_idx % 200 == 0:
+        if step_idx % 10 == 0:
+            ee = data.site_xpos[ee_site_id]
             print(
                 f"  step={step_idx:5d}  phase={phase:<8s}  "
                 f"F={force_report.total_force:5.2f}N  "
                 f"strain={metrics['max_local_strain']:.3f}  "
                 f"vloss={metrics['volume_loss']:.3f}  "
                 f"crushed={int(metrics['is_crushed'])}  "
+                f"ee=({ee[0]:.3f},{ee[1]:.3f},{ee[2]:.3f})  "
+                f"gain={task.arm.task.gain:.3f}  "
                 f"reward={reward:+.2f}"
             )
 

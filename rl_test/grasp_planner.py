@@ -69,8 +69,15 @@ class GraspPose:
     Attributes
     ----------
     position : (3,) ndarray
-        World-frame xyz of the desired gripper centre at the moment the
-        fingers begin to close.
+        Final grasp position — where the gripper should be when the
+        fingers begin to close.  For an object lying flat, this is at
+        the height of the object's *centroid* (so the fingers straddle
+        the object), not above it.
+    hover_position : (3,) ndarray
+        Pre-grasp hover position, well above ``position``.  The state
+        machine should fly here first (with open gripper), then descend
+        slowly to ``position`` before closing.  Splitting these two
+        prevents the EE from crushing flat objects on first contact.
     rotation : mink.SO3
         Desired gripper orientation.  Always top-down here (Z-axis points
         toward the object).
@@ -82,6 +89,10 @@ class GraspPose:
     width_estimate : float
         Estimated object diameter along the short axis, in metres.
         The gripper opening should be at least this wide.
+    object_height : float
+        Vertical extent (Z-range) of the vertex cloud.  The state
+        machine uses this to decide how far to descend during the
+        approach.
     confidence : float
         A 0–1 score indicating how trustworthy the planner thinks its
         choice is.  Low confidence ≈ degenerate eigendecomposition
@@ -94,6 +105,14 @@ class GraspPose:
     short_axis: np.ndarray
     width_estimate: float
     confidence: float
+    hover_position: np.ndarray = None  # type: ignore[assignment]
+    object_height: float = 0.05
+
+    def __post_init__(self):
+        # If only `position` was provided (legacy callers), generate
+        # `hover_position` 8 cm above it so old code paths keep working.
+        if self.hover_position is None:
+            self.hover_position = self.position + np.array([0.0, 0.0, 0.08])
 
 
 # ---------------------------------------------------------------------------
@@ -106,8 +125,15 @@ class PCAGraspPlanner:
     Parameters
     ----------
     hover_offset_z :
-        Vertical offset added to the centroid when computing the target
-        position.  Positive = approach from above.
+        Vertical offset added to the centroid when computing the
+        *hover* position (the high pre-grasp pose).  Positive = approach
+        from above.
+    finger_offset_above_centroid :
+        Vertical offset added to the centroid when computing the *grasp*
+        position (the height where the fingers begin to close).  Positive
+        values keep the pads above the object equator — good for flat
+        objects on a table where dropping below the centroid would put
+        the pads through the table top.
     safety_margin :
         Extra width (m) added to the estimated short-axis diameter when
         recommending a finger opening, to absorb tracking error.
@@ -119,11 +145,13 @@ class PCAGraspPlanner:
 
     def __init__(
         self,
-        hover_offset_z: float = -0.06,
+        hover_offset_z: float = 0.08,
+        finger_offset_above_centroid: float = 0.015,
         safety_margin: float = 0.01,
         min_anisotropy: float = 0.40,
     ):
         self.hover_offset_z = hover_offset_z
+        self.finger_offset_above_centroid = finger_offset_above_centroid
         self.safety_margin = safety_margin
         self.min_anisotropy = min_anisotropy
 
@@ -215,22 +243,38 @@ class PCAGraspPlanner:
         projections = centered @ short_axis_xy
         width = float(projections.max() - projections.min()) + self.safety_margin
 
-        # Position: hover above centroid.
-        position = centroid + np.array([0.0, 0.0, self.hover_offset_z])
+        # Object's vertical extent — used by the state machine to decide
+        # how far to descend.
+        object_height = float(vertices[:, 2].max() - vertices[:, 2].min())
+
+        # Two-stage approach geometry:
+        #   * hover_position: well above the object — safe to fly to with
+        #     the current arm IK at moderate gain;
+        #   * position (the actual grasp pose): at the height of the
+        #     object's centroid Z, plus a small "finger offset" so the
+        #     finger pads end up alongside the object, not above it.
+        #
+        # For a flat object lying on the table, this puts the gripper
+        # mid-height of the object — fingers wrap around its sides
+        # rather than pressing down through its top.  For a tall object,
+        # this puts the gripper near the equator of the cloud.
+        grasp_z = float(centroid[2] + self.finger_offset_above_centroid)
+        grasp_position = np.array([centroid[0], centroid[1], grasp_z])
+        hover_position = grasp_position + np.array([0.0, 0.0, self.hover_offset_z])
 
         # Rotation: gripper Z down (so palm faces the object), gripper X
         # aligned with the short axis (so the fingers close along it).
-        # The original code used a fixed R_carry; here we keep the same
-        # "top-down" geometry but rotate yaw around world Z.
         rotation = (mink.SO3.from_y_radians(np.pi)
                     @ mink.SO3.from_z_radians(yaw + np.pi / 2.0))
 
         return GraspPose(
-            position=position,
+            position=grasp_position,
+            hover_position=hover_position,
             rotation=rotation,
             yaw=yaw,
             short_axis=short_axis_xy,
             width_estimate=width,
+            object_height=object_height,
             confidence=confidence,
         )
 
@@ -238,13 +282,17 @@ class PCAGraspPlanner:
 
     def _fallback_pose(self, centroid: np.ndarray) -> GraspPose:
         """Default top-down approach when PCA is uninformative."""
+        grasp_position = centroid + np.array([0.0, 0.0, 0.005])
+        hover_position = grasp_position + np.array([0.0, 0.0, self.hover_offset_z])
         return GraspPose(
-            position=centroid + np.array([0.0, 0.0, self.hover_offset_z]),
+            position=grasp_position,
+            hover_position=hover_position,
             rotation=(mink.SO3.from_y_radians(np.pi)
                       @ mink.SO3.from_z_radians(np.pi / 2.0)),
             yaw=0.0,
             short_axis=np.array([1.0, 0.0, 0.0]),
             width_estimate=0.06,
+            object_height=0.05,
             confidence=0.0,
         )
 

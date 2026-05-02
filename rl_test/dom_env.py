@@ -237,6 +237,9 @@ class PandaDeformableEnv(gym.Env):
         if self.cfg.grasp_planner == "pca":
             self.planner = PCAGraspPlanner(
                 hover_offset_z=self.cfg.hover_offset_z,
+                finger_offset_above_centroid=getattr(
+                    self.asset, "finger_offset_above_centroid", 0.015
+                ),
             )
         elif self.cfg.grasp_planner == "antipodal":
             from antipodal_planner import AntipodalGraspPlanner, AntipodalParams
@@ -525,18 +528,12 @@ class PandaDeformableEnv(gym.Env):
         Uses pure IK + open gripper; no learned action involved.  Returns
         once the EE is close to the planned position (or after a step budget).
         """
+        # Plan once at the start of the episode.
         self._planned_pose = self._plan_grasp()
+        target_pos = self._planned_pose.position
+        target_rot = self._planned_pose.rotation
 
         for _ in range(self.cfg.approach_max_substeps):
-            # For the legacy 'top' planner re-track the bag each step so the
-            # arm follows if the bag slides or bounces during settling.
-            if self.planner is None:
-                target_pos = self._bag_top()
-                target_rot = self.R_carry
-            else:
-                target_pos = self._planned_pose.position
-                target_rot = self._planned_pose.rotation
-
             self._set_arm_target(target_pos, target_rot)
             self.data.ctrl[7] = self.gripper.ctrl
             mujoco.mj_step(self.model, self.data)

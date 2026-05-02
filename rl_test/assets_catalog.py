@@ -43,7 +43,7 @@ class DeformableAsset:
     key: str                    # short identifier, used in CLI / GUI / file names
     display_name: str           # human-readable label, used in menus
     mesh_file: str              # path to the .obj surface mesh, relative to mesh_dir
-    description: str = ""       # one-line tooltip / blurB
+    description: str = ""       # one-line tooltip / blurb
 
     # Geometry
     flex_dim: int = 3           # 3 = tetrahedral volume, 2 = surface, 1 = rope
@@ -68,8 +68,15 @@ class DeformableAsset:
 
     # Default control parameters known to work for this object
     suggested_target_force: float = 4.0  # N — sane starting point
-    max_safe_force: float = 50.0         # N — crush threshold; clamp target force here
     suggested_target_zone: Tuple[float, float, float] = (0.5, 0.5, 0.50)
+
+    # Grasp geometry — controls where the gripper descends to relative
+    # to the object centroid in the DESCEND phase.  Positive values place
+    # the EE above the centroid (good for thick / tall objects); negative
+    # values place it below (rarely needed).  For thin flat objects like
+    # a chips bag lying flat, +0.015 m keeps the pads in the upper half
+    # of the bag and keeps them clear of the table.
+    finger_offset_above_centroid: float = 0.015
 
     # Tags — useful for filtering ("show me all soft objects")
     tags: List[str] = field(default_factory=list)
@@ -88,7 +95,7 @@ CATALOG: Dict[str, DeformableAsset] = {
         description="Thin polymer pouch with brittle contents — the canonical hard case.",
         flex_dim=3,
         flex_radius=0.006,
-        initial_pos=(0.3, 0, 0.03),
+        initial_pos=(0.3, 0.0, 0.03),
         initial_quat=(0.5, -0.5, 0.5, 0.5),
         # NOTE: total_mass is the *flex* mass (distributed across vertices).
         # The body's rigid inertial mass is set to 10× flex_mass inside
@@ -103,8 +110,6 @@ CATALOG: Dict[str, DeformableAsset] = {
         crush_local_strain=0.40,
         crush_strain_energy=1.5,
         suggested_target_force=4.0,
-        max_safe_force=80.0,
-        suggested_target_zone=(0, 0, -50),
         tags=["food", "packaged", "fragile"],
     ),
 
@@ -212,27 +217,6 @@ CATALOG: Dict[str, DeformableAsset] = {
         crush_strain_energy=0.8,
         suggested_target_force=2.0,
         tags=["medical", "soft", "fragile"],
-    ),
-
-    "apple": DeformableAsset(
-        key="apple",
-        display_name="Apple (concept)",
-        mesh_file="apple.obj",
-        description="Stiffer fruit — more resistant to deformation, but still crushable.",
-        flex_dim=3,
-        flex_radius=0.006,
-        initial_pos=(0.3, 0.0, 0.08),
-        initial_quat=(1.0, 0.0, 0.0, 0.0),
-        total_mass=1,
-        young_modulus=5e2,
-        poisson_ratio=0.46,
-        damping=1,
-        friction=0,
-        crush_volume_loss=0.10,
-        crush_local_strain=0.25,
-        crush_strain_energy=1.0,
-        suggested_target_force=30.0,
-        tags=["food", "stiff"],
     ),
 }
 
