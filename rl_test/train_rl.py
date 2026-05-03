@@ -134,6 +134,8 @@ def _make_success_logger(csv_path: str):
                 "ep_peak_volume_loss", "ep_peak_strain_energy",
                 "ep_initial_height", "ep_peak_height", "ep_mean_height",
                 "ep_final_height", "ep_lift_delta", "ep_dist_to_target_xy",
+                "ep_grasp_z_offset", "ep_finger_center_rel_z",
+                "ep_mean_finger_center_rel_z",
                 "ep_peak_lift_speed", "ep_mean_lift_speed",
                 "ep_peak_force", "ep_peak_target_force",
                 "ep_mean_target_force", "ep_peak_gripper_ctrl",
@@ -162,6 +164,9 @@ def _make_success_logger(csv_path: str):
                     float(info.get("object_height", 0.0)),
                     float(info.get("lift_delta", 0.0)),
                     float(info.get("dist_to_target_xy", 0.0)),
+                    float(info.get("grasp_z_offset", 0.0)),
+                    float(info.get("finger_center_rel_z", 0.0)),
+                    float(info.get("mean_finger_center_rel_z", 0.0)),
                     float(info.get("peak_object_lift_speed", 0.0)),
                     float(info.get("mean_object_lift_speed", 0.0)),
                     float(info.get("peak_force", info.get("force", 0.0))),
@@ -198,7 +203,8 @@ def main():
     p.add_argument("--randomize", action="store_true", default=None)
     p.add_argument("--action-mode",
                    choices=[
-                       "full", "lift", "lift_learn_force", "lift_xy_force",
+                       "full", "lift", "lift_learn_force",
+                       "grasp_height_lift_force", "lift_xy_force",
                        "lift_fixed_force", "force_only",
                    ],
                    default=None,
@@ -206,6 +212,8 @@ def main():
                         "(2D — Δz + force) is recommended for diagnosing "
                         "non-learning runs; 'lift_learn_force' adds the "
                         "fixed-force lift curriculum while learning force; "
+                        "'grasp_height_lift_force' learns the scripted grasp "
+                        "height before lifting; "
                         "'lift_xy_force' additionally unlocks XY transport "
                         "after lift; "
                         "'lift_fixed_force' (1D) tests vertical lift with "

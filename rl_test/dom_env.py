@@ -116,11 +116,14 @@ class EnvConfig:
     grasp_planner: str = "pca"          # 'pca' | 'top'  ('top' = legacy argmax-z)
     hover_offset_z: float = -0.06        # m, distance above object centroid
     grasp_z_offset: Optional[float] = None
+    grasp_z_action_min: float = -0.020
+    grasp_z_action_max: float = 0.005
 
     # action scaling
     max_ee_step: float = 0.01           # m per env-step (10 mm — small)
     force_min: float = 25.0            # N — minimum target force RL can pick
     force_max: float = 60.0             # N — maximum
+    hard_force_limit: float = 120.0     # measured N; treat spikes above this as crush
 
     lift_contact_threshold: float = 20.0  # N - force needed before lift bias
     lift_min_up_fraction: float = 0.50    # min upward dz after contact
@@ -136,7 +139,7 @@ class EnvConfig:
     transport_z_target_bias: float = 0.75
 
     # action space simplification (diagnostic / curriculum)
-    action_mode: str = "full"           # 'full' | 'lift' | 'lift_learn_force' | 'lift_xy_force' | 'lift_fixed_force' | 'force_only'
+    action_mode: str = "full"           # 'full' | 'lift' | 'lift_learn_force' | 'grasp_height_lift_force' | 'lift_xy_force' | 'lift_fixed_force' | 'force_only'
     # 'full'       — Δx, Δy, Δz, target_force            (default, hardest)
     # 'lift'       — Δz only, fixed Δx=Δy=0, target_force (medium, recommended for diagnosis)
     # 'force_only' — target_force only, EE held fixed     (easiest, sanity check)
@@ -155,6 +158,9 @@ class EnvConfig:
     target_radius: float = 0.10
     min_lift_height: float = 0.50
     hold_steps: int = 20
+    placement_height_margin: float = 0.015
+    stable_linear_speed: float = 0.01
+    release_force_threshold: float = 0.5
 
     # randomization
     randomize: bool = False
@@ -186,10 +192,13 @@ class PandaDeformableEnv(gym.Env):
         xml_path = build_scene_xml(self.asset, overrides=self.cfg.asset_overrides)
         self.model = mujoco.MjModel.from_xml_path(xml_path)
         self.data = mujoco.MjData(self.model)
+        mujoco.mj_forward(self.model, self.data)
         self.configuration = mink.Configuration(self.model)
 
         # ---- attached components ----------------------------------------
         self.ee_site_id = self.model.site("attachment_site").id
+        self.left_pad_site_id = self.model.site("left_pad_site").id
+        self.right_pad_site_id = self.model.site("right_pad_site").id
         self.gripper = AdaptiveForceGripController(
             ForceGripParams(
                 target_force=self.asset.suggested_target_force,
@@ -207,6 +216,11 @@ class PandaDeformableEnv(gym.Env):
                 crush_strain_energy=self.asset.crush_strain_energy,
             ),
         )
+        table_top_id = self.model.geom("table_top").id
+        table_top_z = float(
+            self.data.geom_xpos[table_top_id][2]
+            + self.model.geom_size[table_top_id][2]
+        )
         self.success = SuccessChecker(
             self.compression, self.force_sensor,
             SuccessConfig(
@@ -214,6 +228,10 @@ class PandaDeformableEnv(gym.Env):
                 target_radius=self.cfg.target_radius,
                 min_lift_height=self.cfg.min_lift_height,
                 hold_steps=self.cfg.hold_steps,
+                table_top_z=table_top_z,
+                placement_height_margin=self.cfg.placement_height_margin,
+                stable_linear_speed=self.cfg.stable_linear_speed,
+                release_force_threshold=self.cfg.release_force_threshold,
             ),
         )
 
@@ -282,6 +300,8 @@ class PandaDeformableEnv(gym.Env):
             self._action_dim = 4
         elif self.cfg.action_mode in ("lift", "lift_learn_force"):
             self._action_dim = 2
+        elif self.cfg.action_mode == "grasp_height_lift_force":
+            self._action_dim = 3
         elif self.cfg.action_mode == "lift_fixed_force":
             self._action_dim = 1
         elif self.cfg.action_mode == "force_only":
@@ -289,7 +309,8 @@ class PandaDeformableEnv(gym.Env):
         else:
             raise ValueError(
                 f"Unknown action_mode {self.cfg.action_mode!r}; "
-                f"expected 'full' | 'lift' | 'lift_learn_force' | 'lift_xy_force' | "
+                f"expected 'full' | 'lift' | 'lift_learn_force' | "
+                f"'grasp_height_lift_force' | 'lift_xy_force' | "
                 f"'lift_fixed_force' | 'force_only'"
             )
         self.action_space = spaces.Box(
@@ -310,6 +331,12 @@ class PandaDeformableEnv(gym.Env):
         self._sum_target_force = 0.0
         self._peak_gripper_ctrl = 0.0
         self._sum_gripper_ctrl = 0.0
+        self._sum_finger_center_rel_z = 0.0
+        self._scripted_approach_done = False
+        self._episode_grasp_z_offset = (
+            float(self.cfg.grasp_z_offset)
+            if self.cfg.grasp_z_offset is not None else None
+        )
         self._viewer = None
         self.np_random = np.random.default_rng()
 
@@ -346,10 +373,19 @@ class PandaDeformableEnv(gym.Env):
         self.work_monitor.reset(obj0, ee0)
         self.recovery_monitor.snapshot_initial(verts)
 
+        self._scripted_approach_done = False
+        self._episode_grasp_z_offset = (
+            float(self.cfg.grasp_z_offset)
+            if self.cfg.grasp_z_offset is not None else None
+        )
+
         # --- run scripted approach ---
-        # Drives the EE to a hover point above the object.  Done once per
-        # episode, before the policy gets control.
-        self._scripted_approach()
+        # In most modes this is done before the first policy action. In
+        # grasp_height_lift_force, the first policy action chooses the grasp
+        # height, so the approach is deferred until step().
+        if self.cfg.action_mode != "grasp_height_lift_force":
+            self._scripted_approach()
+            self._scripted_approach_done = True
 
         self._env_step = 0
         ee_pos = self.data.site_xpos[self.ee_site_id].copy()
@@ -366,11 +402,40 @@ class PandaDeformableEnv(gym.Env):
         self._sum_target_force = 0.0
         self._peak_gripper_ctrl = 0.0
         self._sum_gripper_ctrl = 0.0
+        self._sum_finger_center_rel_z = 0.0
         return self._build_observation(), self._info()
 
     def step(self, action: np.ndarray
              ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         a = np.asarray(action, dtype=np.float32).clip(-1.0, 1.0)
+        if (
+            self.cfg.action_mode == "grasp_height_lift_force"
+            and not self._scripted_approach_done
+        ):
+            # First policy action chooses the scripted pre-grasp height. This
+            # keeps approach IK deterministic while letting RL learn whether
+            # the bag should be gripped lower or higher.
+            z01 = 0.5 * (float(a[0]) + 1.0)
+            self._episode_grasp_z_offset = (
+                float(self.cfg.grasp_z_action_min)
+                + z01 * (
+                    float(self.cfg.grasp_z_action_max)
+                    - float(self.cfg.grasp_z_action_min)
+                )
+            )
+            self._scripted_approach(grasp_z_offset=self._episode_grasp_z_offset)
+            self._scripted_approach_done = True
+
+            ee_pos = self.data.site_xpos[self.ee_site_id].copy()
+            obj_pos = self._object_centroid()
+            self._prev_ee_pos = ee_pos
+            self._prev_obj_pos = obj_pos
+            self._initial_obj_height = float(obj_pos[2])
+            self._peak_obj_height = float(obj_pos[2])
+            self._sum_obj_height = 0.0
+            self._peak_obj_lift_speed = 0.0
+            self._sum_obj_lift_speed = 0.0
+
         measured_before_action = self.force_sensor.measure(self.data)
 
         # Expand to the full 4D action [Δx, Δy, Δz, force_norm] depending
@@ -401,6 +466,21 @@ class PandaDeformableEnv(gym.Env):
                 z_cmd = min_up + (1.0 - min_up) * up01
                 z_cmd *= max(float(self.cfg.lift_fixed_step_scale), 0.0)
             full = np.array([0.0, 0.0, z_cmd, float(a[1])], dtype=np.float32)
+        elif self.cfg.action_mode == "grasp_height_lift_force":
+            # 3D input: grasp_z_offset, dz, force. The first component only
+            # affects the deferred scripted approach above; after that, use
+            # the same stable lift curriculum as lift_learn_force.
+            if self._env_step < self.cfg.lift_fixed_settle_steps:
+                z_cmd = 0.0
+            else:
+                z_cmd = float(a[1])
+                up01 = 0.5 * (z_cmd + 1.0)
+                min_up = float(np.clip(
+                    self.cfg.lift_fixed_min_up_fraction, 0.0, 1.0
+                ))
+                z_cmd = min_up + (1.0 - min_up) * up01
+                z_cmd *= max(float(self.cfg.lift_fixed_step_scale), 0.0)
+            full = np.array([0.0, 0.0, z_cmd, float(a[2])], dtype=np.float32)
         elif self.cfg.action_mode == "lift_xy_force":
             # 4D input: dx, dy, dz, learned force. This preserves the useful
             # lift curriculum, then unlocks lateral transport after a real lift.
@@ -518,6 +598,11 @@ class PandaDeformableEnv(gym.Env):
                 self._peak_measured_force, float(last_force_report.total_force)
             )
             self.success.update(self.data, last_metrics)
+            if last_force_report.total_force > self.cfg.hard_force_limit:
+                last_metrics = dict(last_metrics)
+                last_metrics["is_crushed"] = True
+                crushed = True
+                break
             if last_metrics["is_crushed"]:
                 crushed = True
                 break
@@ -558,12 +643,27 @@ class PandaDeformableEnv(gym.Env):
         )
         ee_up = max(0.0, float(ee_now[2] - self._prev_ee_pos[2]))
         r_ee_up = (
-            100.0 * ee_up
+            300.0 * ee_up
             if last_force_report.total_force > 5.0 else 0.0
         )
         if r_ee_up:
             reward += r_ee_up
         breakdown["ee_up"] = r_ee_up
+
+        finger_rel_z = self._finger_center_rel_z(obj_now)
+        self._sum_finger_center_rel_z += finger_rel_z
+        if self.cfg.action_mode == "grasp_height_lift_force":
+            # Prefer the pads around or slightly under the object centroid.
+            # A top pinch can show high force but still slide off during carry.
+            r_finger_depth = 4.0 * float(np.exp(-abs(finger_rel_z) / 0.015))
+            if finger_rel_z > 0.0:
+                r_finger_depth -= 20.0 * min(finger_rel_z / 0.03, 1.0)
+            elif finger_rel_z < -0.018:
+                r_finger_depth -= 18.0 * min((-finger_rel_z - 0.018) / 0.025, 1.0)
+        else:
+            r_finger_depth = 0.0
+        reward += r_finger_depth
+        breakdown["finger_depth"] = r_finger_depth
 
         self._env_step += 1
         terminated = bool(crushed or succeeded)
@@ -632,6 +732,11 @@ class PandaDeformableEnv(gym.Env):
             "intact": report.intact,
             "lifted": report.lifted,
             "held": report.held,
+            "placed": report.placed,
+            "stable": report.stable,
+            "released": report.released,
+            "object_speed": report.object_speed,
+            "object_bottom_height": report.bottom_height,
             "reward_breakdown": breakdown,
             "sensor_mode": self.force_sensor.active_mode,
         })
@@ -673,6 +778,15 @@ class PandaDeformableEnv(gym.Env):
 
     def _object_vertices(self) -> np.ndarray:
         return self.data.flexvert_xpos[self.compression.vert_slice].copy()
+
+    def _finger_center(self) -> np.ndarray:
+        left = self.data.site_xpos[self.left_pad_site_id]
+        right = self.data.site_xpos[self.right_pad_site_id]
+        return 0.5 * (left + right)
+
+    def _finger_center_rel_z(self, obj: Optional[np.ndarray] = None) -> float:
+        obj_pos = self._object_centroid() if obj is None else obj
+        return float(self._finger_center()[2] - obj_pos[2])
 
     def _bag_top(self) -> np.ndarray:
         verts = self.data.flexvert_xpos
@@ -753,7 +867,7 @@ class PandaDeformableEnv(gym.Env):
             object_height=float(verts_max[2] - verts_min[2]),
         )
 
-    def _scripted_approach(self) -> None:
+    def _scripted_approach(self, grasp_z_offset: Optional[float] = None) -> None:
         """Fly the gripper to a hover point above the planned grasp pose.
 
         Uses pure IK + open gripper; no learned action involved. Like
@@ -762,6 +876,15 @@ class PandaDeformableEnv(gym.Env):
         """
         # Plan once at the start of the episode.
         self._planned_pose = self._plan_grasp()
+        if grasp_z_offset is not None:
+            verts = self._object_vertices()
+            centroid = verts.mean(axis=0)
+            verts_max = verts.max(axis=0)
+            self._planned_pose.position = self._planned_pose.position.copy()
+            self._planned_pose.hover_position = self._planned_pose.hover_position.copy()
+            self._planned_pose.position[2] = float(centroid[2] + grasp_z_offset)
+            self._planned_pose.hover_position[:2] = self._planned_pose.position[:2]
+            self._planned_pose.hover_position[2] = float(verts_max[2] + 0.08)
         hover_pos = np.asarray(self._planned_pose.hover_position).copy()
         grasp_pos = np.asarray(self._planned_pose.position).copy()
         target_rot = self._planned_pose.rotation
@@ -822,6 +945,11 @@ class PandaDeformableEnv(gym.Env):
             self._sum_obj_height / max(self._env_step, 1)
             if self._env_step > 0 else float(obj[2])
         )
+        finger_rel_z = self._finger_center_rel_z(obj)
+        mean_finger_rel_z = (
+            self._sum_finger_center_rel_z / max(self._env_step, 1)
+            if self._env_step > 0 else finger_rel_z
+        )
         return {
             "asset": self.asset.key,
             "env_step": self._env_step,
@@ -833,6 +961,12 @@ class PandaDeformableEnv(gym.Env):
             "lift_delta": float(self._peak_obj_height - self._initial_obj_height),
             "dist_to_target_xy": float(np.linalg.norm(obj[:2] - target[:2])),
             "dist_to_target": float(np.linalg.norm(obj - target)),
+            "grasp_z_offset": (
+                float(self._episode_grasp_z_offset)
+                if self._episode_grasp_z_offset is not None else 0.0
+            ),
+            "finger_center_rel_z": finger_rel_z,
+            "mean_finger_center_rel_z": float(mean_finger_rel_z),
         }
 
 
@@ -854,6 +988,7 @@ def env_from_experiment_config(exp: ExperimentConfig,
     diagnostic_min_lift = (
         0.06 if exp.action_mode in (
             "lift_fixed_force", "lift_learn_force", "lift_xy_force",
+            "grasp_height_lift_force",
         )
         else exp.min_lift_height
     )
@@ -871,6 +1006,9 @@ def env_from_experiment_config(exp: ExperimentConfig,
             target_radius=exp.target_radius,
             min_lift_height=diagnostic_min_lift,
             hold_steps=exp.hold_steps,
+            placement_height_margin=exp.placement_height_margin,
+            stable_linear_speed=exp.stable_linear_speed,
+            release_force_threshold=exp.release_force_threshold,
             randomize=exp.randomize,
             randomize_visual=exp.randomize_visual,
             randomize_physics=exp.randomize_physics,

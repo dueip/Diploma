@@ -143,7 +143,43 @@ DEFAULT_OUTPUT_DIR = os.path.normpath(
     os.path.join(os.path.dirname(__file__), "..", "mink", "examples", "franka_emika_panda")
 )
 DEFAULT_SCENE_INCLUDE = "mjx_scene.xml"
+DEFAULT_PANDA_INCLUDE = "mjx_panda.xml"
 DEFAULT_TEXTURE_FILE = "assets/tex.png"
+
+
+def _xml_path(path: str) -> str:
+    return os.path.abspath(path).replace("\\", "/")
+
+
+def _prepare_local_scene_include(output_dir: str, scene_include: str) -> str:
+    """Create local include files when output_dir differs from the Panda XML dir."""
+    if os.path.abspath(output_dir) == os.path.abspath(DEFAULT_OUTPUT_DIR):
+        return scene_include
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    panda_src = os.path.join(DEFAULT_OUTPUT_DIR, DEFAULT_PANDA_INCLUDE)
+    panda_dst = os.path.join(output_dir, "mjx_panda_abs.xml")
+    with open(panda_src, "r", encoding="utf-8") as fh:
+        panda_xml = fh.read()
+    panda_xml = panda_xml.replace(
+        'meshdir="assets"',
+        f'meshdir="{_xml_path(os.path.join(DEFAULT_OUTPUT_DIR, "assets"))}"',
+    )
+    with open(panda_dst, "w", encoding="utf-8") as fh:
+        fh.write(panda_xml)
+
+    scene_src = os.path.join(DEFAULT_OUTPUT_DIR, scene_include)
+    scene_dst = os.path.join(output_dir, "mjx_scene_abs.xml")
+    with open(scene_src, "r", encoding="utf-8") as fh:
+        scene_xml = fh.read()
+    scene_xml = scene_xml.replace(
+        f'<include file="{DEFAULT_PANDA_INCLUDE}"/>',
+        f'<include file="{_xml_path(panda_dst)}"/>',
+    )
+    with open(scene_dst, "w", encoding="utf-8") as fh:
+        fh.write(scene_xml)
+    return _xml_path(scene_dst)
 
 
 def build_scene_xml(
@@ -197,11 +233,25 @@ def build_scene_xml(
     # 10× flex_mass, where flex_mass = asset.total_mass.
     flex_mass = asset.total_mass
     body_mass = asset.total_mass * 10.0
+    scene_include = _prepare_local_scene_include(output_dir, scene_include)
+
+    mesh_file = asset.mesh_file
+    if not os.path.isabs(mesh_file):
+        mesh_file = os.path.join(DEFAULT_OUTPUT_DIR, "assets", mesh_file)
+
+    texture = texture_file or DEFAULT_TEXTURE_FILE
+    if not os.path.isabs(texture):
+        texture = os.path.join(DEFAULT_OUTPUT_DIR, texture)
+
+    include = scene_include
+    if not os.path.isabs(include):
+        include = os.path.join(DEFAULT_OUTPUT_DIR, include)
+
     params = dict(
         asset_key=asset.key,
-        scene_include=scene_include,
-        texture_file=texture_file or DEFAULT_TEXTURE_FILE,
-        mesh_file=asset.mesh_file,
+        scene_include=include,
+        texture_file=texture,
+        mesh_file=mesh_file,
         flex_dim=asset.flex_dim,
         flex_radius=asset.flex_radius,
         total_mass=asset.total_mass,

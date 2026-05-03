@@ -42,7 +42,7 @@ class RewardWeights:
     # shaping weights
     reach_weight: float = 1.0          # multiplies -‖p - p*‖
     height_bonus: float = 20.0         # rewards lifting above lift_reference_z
-    lift_speed_bonus: float = 25.0     # rewards upward object velocity, m/s
+    lift_speed_bonus: float = 150.0    # rewards upward object velocity, m/s
     lift_speed_cap: float = 0.0        # <= 0 means uncapped speed reward
     lift_reference_z: float = 0.03     # chips starts near this height
     no_lift_penalty: float = 2.0

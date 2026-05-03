@@ -78,7 +78,7 @@ class ExperimentConfig:
     # Override asset.finger_offset_above_centroid for the scripted pre-grasp.
 
     # --- RL action space (for diagnostic / curriculum use) ---
-    action_mode: str = "full"          # 'full' | 'lift' | 'lift_learn_force' | 'lift_xy_force' | 'lift_fixed_force' | 'force_only'
+    action_mode: str = "full"          # 'full' | 'lift' | 'lift_learn_force' | 'grasp_height_lift_force' | 'lift_xy_force' | 'lift_fixed_force' | 'force_only'
     debug_print_reward_every: int = 0  # 0 = off; e.g. 50 prints every 50 env-steps
 
     # --- success criterion ---
@@ -86,6 +86,9 @@ class ExperimentConfig:
     target_radius: float = 0.10
     min_lift_height: float = 0.50
     hold_steps: int = 20
+    placement_height_margin: float = 0.015
+    stable_linear_speed: float = 0.01
+    release_force_threshold: float = 0.5
 
     # --- compression thresholds ---
     crush_volume_loss_override: Optional[float] = None
@@ -108,7 +111,7 @@ class ExperimentConfig:
     # --- reward weights (only used in RL training; ignored in baseline) ---
     reach_weight: float = 1.0
     height_bonus: float = 80.0
-    lift_speed_bonus: float = 25.0
+    lift_speed_bonus: float = 150.0
     lift_speed_cap: float = 0.0
     alpha_force: float = 0.05
     beta_deform: float = 5.0
@@ -235,6 +238,7 @@ def _preset_chips_legacy() -> ExperimentConfig:
         controller="force",
         target_force=4.0,
         grasp_planner="top",
+        grasp_z_offset=-0.010,
     )
 
 def _preset_apple() -> ExperimentConfig:

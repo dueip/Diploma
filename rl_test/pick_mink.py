@@ -69,12 +69,20 @@ from success_checker import SuccessChecker, SuccessConfig
 
 # Path to the model XML used when no --asset / --config is supplied.
 # Kept for backwards compatibility with the original direct-XML invocation.
-_XML_DEFAULT = "mink/examples/franka_emika_panda/chipsmodel.xml"
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_XML_DEFAULT = os.path.join(
+    _REPO_ROOT, "mink", "examples", "franka_emika_panda", "chipsmodel.xml"
+)
 
 SLEEP_DT = 0.000001
 IK_DT = 0.01
 APPROACH_STEPS = 300
-LIFT_Z = 0.65
+LIFT_Z = 0.54
+MOVE_GAIN = 0.055
+MOVE_GAIN_NEAR_TARGET = 0.04
+MOVE_STEP_XY = 0.014
+MOVE_FORCE_FLOOR_RATIO = 0.78
+MOVE_FORCE_RELAX_RATIO = 0.92
 
 
 # ---------------------------------------------------------------------------
@@ -148,7 +156,7 @@ class PickAndPlaceTask:
 
     def __init__(self, arm: ArmIKController, gripper, force_sensor: GripForceSensor,
                  model, data, table_geom_name="table_top", lift_z=LIFT_Z,
-                 planner=None):
+                 planner=None, grasp_z_offset=None):
         self.arm = arm
         self.gripper = gripper
         self.force_sensor = force_sensor
@@ -158,6 +166,7 @@ class PickAndPlaceTask:
         self.lift_z = lift_z
         self.phase = self.APPROACH
         self.planner = planner
+        self.grasp_z_offset = grasp_z_offset
 
         # Default carry orientation; updated by the planner in phase_approach.
         self.R_carry = (mink.SO3.from_y_radians(np.pi)
@@ -174,6 +183,9 @@ class PickAndPlaceTask:
         # IK can't reach (e.g. table collision).
         self._descend_steps = 0
         self._descend_max_steps = 800
+        self._grasp_force_target = None
+        self._lift_regrip_ticks = 0
+        self._retreat_xy = None
 
     # -- helpers ------------------------------------------------------------
 
@@ -184,6 +196,9 @@ class PickAndPlaceTask:
     def _flex_vertices(self):
         # Read all flex vertices for this scene's single flex.
         return self.data.flexvert_xpos.copy()
+
+    def _object_centroid(self):
+        return self._flex_vertices().mean(axis=0)
 
     def _ensure_plan(self):
         """Lazy: plan the grasp the first time we enter APPROACH."""
@@ -214,7 +229,15 @@ class PickAndPlaceTask:
             verts_max = verts.max(axis=0)
             center_xy = (verts_min[:2] + verts_max[:2]) / 2.0
             obj_top_z = float(verts_max[2])
-            grasp_z = float(verts.mean(axis=0)[2]) + 0.015
+            centroid = verts.mean(axis=0)
+            # For a flat bag, centroid+15mm is a top pinch. Grip slightly
+            # below the centroid so the pads support the object instead of
+            # sliding over its upper face during transport.
+            z_offset = (
+                float(self.grasp_z_offset)
+                if self.grasp_z_offset is not None else -0.010
+            )
+            grasp_z = float(centroid[2]) + z_offset
 
             # Compute the yaw that aligns the fingers with the bag's short
             # horizontal axis — same logic as PCAGraspPlanner.  The fixed
@@ -238,6 +261,8 @@ class PickAndPlaceTask:
             self.grasp_target = np.array([center_xy[0], center_xy[1], grasp_z])
             self.hover_target = np.array([center_xy[0], center_xy[1], obj_top_z + 0.08])
             self.planned_target = self.grasp_target.copy()
+            print(f"[plan] legacy grasp_z_offset={z_offset:+.3f}m  "
+                  f"centroid_z={centroid[2]:.3f}m  grasp_z={grasp_z:.3f}m")
 
     def _table_top_z(self):
         pos = self.data.geom_xpos[self.table_id]
@@ -316,46 +341,92 @@ class PickAndPlaceTask:
         # Drive the gripper one step toward target force.
         f = self._measured_force()
         self.gripper.update(f)
-        if self.gripper.is_settled(f):
+        target_force = float(getattr(getattr(self.gripper, "p", None), "target_force", 0.0))
+        tolerance = float(getattr(getattr(self.gripper, "p", None), "force_tolerance", 1.5))
+        raw_force_ready = target_force > 0.0 and f >= max(0.0, target_force - tolerance)
+        raw_force_overshoot = target_force > 0.0 and f >= target_force + 2.0 * tolerance
+        if raw_force_ready or self.gripper.is_settled(f):
+            # Do not wait on the smoothed settle counter once the real measured
+            # force is already in-band. Waiting here pins the bag against the
+            # table and accumulates local strain before lift begins.
             self.arm.set_gain(0.15)  # slow lift to reduce inertial crush
+            if hasattr(self.gripper, "p"):
+                self._grasp_force_target = float(self.gripper.p.target_force)
+            if raw_force_overshoot:
+                self.gripper.step_open()
             return self.LIFT
         return self.GRIP
 
     def phase_lift(self):
         # Keep regulating force during lift to prevent slip.
-        self.gripper.update(self._measured_force())
+        measured_force = self._measured_force()
+        self.gripper.update(measured_force)
         ee = self.arm.ee_pos
+        if self._grasp_force_target is not None and ee[2] > self.lift_z - 0.10:
+            force_floor = self._grasp_force_target * MOVE_FORCE_FLOOR_RATIO
+            if measured_force < force_floor and self._lift_regrip_ticks < 120:
+                self._lift_regrip_ticks += 1
+                if hasattr(self.gripper, "p"):
+                    self.gripper.p.target_force = self._grasp_force_target
+                self.arm.set_gain(0.02)
+                self.arm.move_to(ee, self.R_carry)
+                return self.LIFT
+            if measured_force >= force_floor:
+                self._lift_regrip_ticks = 0
         # Use fixed grasp XY — tracking current ee[0]/ee[1] amplifies the
         # natural X-drift that occurs as the arm extends upward, causing
         # oscillation that spikes local strain and crushes the bag.
         target = np.array([self.grasp_target[0], self.grasp_target[1], self.lift_z])
-        # Pre-decelerate over the last 20 cm.  At gain=0.01 the IK commands
-        # ~1 m/s at 20 cm out and exponentially decays to ~0.1 m/s at 2 cm
-        # out, so the arm enters MOVE at near-zero vertical velocity.
-        if ee[2] >= self.lift_z - 0.20 and self.arm.task.gain > 0.012:
-            self.arm.set_gain(0.01)
+        # Pre-decelerate over the last 12 cm so MOVE starts without a vertical
+        # impulse, but do not spend hundreds of steps hanging at high strain.
+        if ee[2] >= self.lift_z - 0.12 and self.arm.task.gain > 0.035:
+            self.arm.set_gain(0.03)
         self.arm.move_to(target, self.R_carry)
         if ee[2] >= self.lift_z - 0.02:
             return self.MOVE
         return self.LIFT
 
     def phase_move(self):
-        # Restore a reasonable gain for horizontal travel.  The pre-decel
-        # left it at 0.01 (too slow for 30+ cm of XY movement — causes the
-        # arm to sweep through configurations where the bag hits the robot
-        # body).  0.3 is fast enough to be smooth without oscillating.
-        if self.arm.task.gain < 0.2:
-            self.arm.set_gain(0.3)
-        self.gripper.update(self._measured_force())
+        # Transport is object-centric: command small nudges in the direction
+        # the bag centroid still needs to move. An absolute EE target at the
+        # table centre made the arm sweep through a bad path and crushed the
+        # bag while the object was still far from the cylinder centre.
+        if self.arm.task.gain > MOVE_GAIN + 0.01 or self.arm.task.gain < MOVE_GAIN - 0.01:
+            self.arm.set_gain(MOVE_GAIN)
+        if hasattr(self.gripper, "p") and self._grasp_force_target is not None:
+            self.gripper.p.target_force = max(
+                self._grasp_force_target * MOVE_FORCE_RELAX_RATIO,
+                self._grasp_force_target - 4.0,
+            )
+        measured_force = self._measured_force()
+        self.gripper.update(measured_force)
         ee = self.arm.ee_pos
         xy = self._table_xy()
-        target = np.array([xy[0], xy[1], self.lift_z])
-        self.arm.move_to(target, self.R_carry)
-        if np.linalg.norm(ee[:2] - xy) < 0.08:
+        obj = self._object_centroid()
+        err = xy - obj[:2]
+        dist = float(np.linalg.norm(err))
+        if dist < 0.04:
+            self.arm.set_gain(MOVE_GAIN_NEAR_TARGET)
+            if hasattr(self.gripper, "p") and self._grasp_force_target is not None:
+                self.gripper.p.target_force = self._grasp_force_target
             return self.LOWER
+        if self._grasp_force_target is not None:
+            force_floor = self._grasp_force_target * MOVE_FORCE_FLOOR_RATIO
+            if measured_force < force_floor:
+                if hasattr(self.gripper, "p"):
+                    self.gripper.p.target_force = self._grasp_force_target
+                self.arm.move_to(np.array([ee[0], ee[1], self.lift_z]), self.R_carry)
+                return self.MOVE
+        direction = err / max(dist, 1e-9)
+        step_xy = min(MOVE_STEP_XY, 0.25 * dist)
+        target_xy = ee[:2] + direction * step_xy
+        target = np.array([target_xy[0], target_xy[1], self.lift_z])
+        self.arm.move_to(target, self.R_carry)
         return self.MOVE
 
     def phase_lower(self):
+        if self.arm.task.gain > MOVE_GAIN_NEAR_TARGET + 0.01:
+            self.arm.set_gain(MOVE_GAIN_NEAR_TARGET)
         self.gripper.update(self._measured_force())
         ee = self.arm.ee_pos
         xy = self._table_xy()
@@ -370,12 +441,14 @@ class PickAndPlaceTask:
 
     def phase_release(self):
         if self.gripper.step_open():
+            self._retreat_xy = self.arm.ee_pos[:2].copy()
             return self.RETREAT
         return self.RELEASE
 
     def phase_retreat(self):
         self.gripper.ctrl = self.gripper.open_val
-        xy = self._table_xy()
+        ee = self.arm.ee_pos
+        xy = self._retreat_xy if self._retreat_xy is not None else ee[:2]
         target = np.array([xy[0], xy[1], self.lift_z])
         self.arm.move_to(target, self.R_carry)
         return self.RETREAT
@@ -404,9 +477,16 @@ def build_gripper(cfg: ExperimentConfig, physics_dt: float):
     if cfg.controller == "crush":
         return FixedPositionGripController(physics_dt=physics_dt)
     if cfg.controller == "force":
+        if cfg.target_force > 55.0:
+            print(f"[warn] target_force={cfg.target_force:.1f}N is unsafe for "
+                  "the chips scripted placement controller; clamping to 55N.")
+            cfg.target_force = 55.0
         params = ForceGripParams(
             target_force=cfg.target_force,
             physics_dt=physics_dt,
+            force_smooth_alpha=0.35,
+            close_speed=0.12,
+            initial_pre_close_speed=0.18,
         )
         return AdaptiveForceGripController(params)
     if cfg.controller == "rl":
@@ -458,6 +538,9 @@ def parse_args() -> ExperimentConfig:
     p.add_argument("--target-x", type=float, default=None)
     p.add_argument("--target-y", type=float, default=None)
     p.add_argument("--target-z", type=float, default=None)
+    p.add_argument("--grasp-z-offset", type=float, default=None,
+                   help="Override gripper height relative to object centroid "
+                        "during scripted grasp; negative grips lower.")
 
     a = p.parse_args()
 
@@ -509,6 +592,8 @@ def parse_args() -> ExperimentConfig:
         cfg.target_xyz[1] = a.target_y
     if a.target_z is not None:
         cfg.target_xyz[2] = a.target_z
+    if a.grasp_z_offset is not None:
+        cfg.grasp_z_offset = a.grasp_z_offset
 
     if cfg.run_id is None:
         ts = time.strftime("%Y%m%d_%H%M%S")
@@ -543,7 +628,13 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
     # a matching mesh on disk.
     asset = get_asset(cfg.asset_key)
     try:
-        xml_path = build_scene_xml(asset, overrides=cfg.asset_overrides)
+        scene_name = f"{cfg.run_id or cfg.asset_key}.xml"
+        xml_path = build_scene_xml(
+            asset,
+            output_dir=os.path.join(os.path.dirname(__file__), "generated_scenes"),
+            overrides=cfg.asset_overrides,
+            filename=scene_name,
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] scene_builder failed ({exc}); falling back to {_XML_DEFAULT}")
         xml_path = _XML_DEFAULT
@@ -576,11 +667,20 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
     )
     compression = CompressionMonitor(model, "pack", thresholds=thresholds)
 
+    mujoco.mj_forward(model, data)
+    table_top_id = model.geom("table_top").id
+    table_top_z = float(
+        data.geom_xpos[table_top_id][2] + model.geom_size[table_top_id][2]
+    )
     success_cfg = SuccessConfig(
         target_xyz=np.asarray(cfg.target_xyz, dtype=np.float64),
         target_radius=cfg.target_radius,
         min_lift_height=cfg.min_lift_height,
         hold_steps=cfg.hold_steps,
+        table_top_z=table_top_z,
+        placement_height_margin=cfg.placement_height_margin,
+        stable_linear_speed=cfg.stable_linear_speed,
+        release_force_threshold=cfg.release_force_threshold,
     )
     success = SuccessChecker(compression, force_sensor, success_cfg)
 
@@ -624,6 +724,7 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
     task = PickAndPlaceTask(
         arm, gripper, force_sensor, model, data, "table_top",
         planner=planner_obj,
+        grasp_z_offset=cfg.grasp_z_offset,
     )
 
     # Reset
@@ -721,6 +822,9 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
 
         if step_idx % 10 == 0:
             ee = data.site_xpos[ee_site_id]
+            target_xy = np.asarray(cfg.target_xyz, dtype=np.float64)[:2]
+            obj_dxy = float(np.linalg.norm(report.object_xyz[:2] - target_xy))
+            ee_dxy = float(np.linalg.norm(ee[:2] - target_xy))
             print(
                 f"  step={step_idx:5d}  phase={phase:<8s}  "
                 f"F={force_report.total_force:5.2f}N  "
@@ -728,6 +832,8 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
                 f"vloss={metrics['volume_loss']:.3f}  "
                 f"crushed={int(metrics['is_crushed'])}  "
                 f"ee=({ee[0]:.3f},{ee[1]:.3f},{ee[2]:.3f})  "
+                f"obj=({report.object_xyz[0]:.3f},{report.object_xyz[1]:.3f},{report.object_xyz[2]:.3f})  "
+                f"dxy(obj/ee)={obj_dxy:.3f}/{ee_dxy:.3f}  "
                 f"gain={task.arm.task.gain:.3f}  "
                 f"reward={reward:+.2f}"
             )
@@ -802,6 +908,9 @@ def run_episode(cfg: ExperimentConfig, on_step=None) -> None:
     print(f"  reached / intact / lifted / held = "
           f"{int(summary.reached)} / {int(summary.intact)} / "
           f"{int(summary.lifted)} / {int(summary.held)}")
+    print(f"  placed / released / stable = "
+          f"{int(summary.placed)} / {int(summary.released)} / "
+          f"{int(summary.stable)}")
     print(f"  peak force      = {summary.peak_force:.2f} N")
     print(f"  peak vol loss   = {summary.peak_volume_loss:.3f}")
     print(f"  peak strain     = {summary.peak_local_strain:.3f}")

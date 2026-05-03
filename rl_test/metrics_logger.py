@@ -49,6 +49,9 @@ class EpisodeSummary:
     intact: bool = True
     lifted: bool = False
     held: bool = False
+    placed: bool = False
+    stable: bool = False
+    released: bool = False
     peak_force: float = 0.0
     peak_volume_loss: float = 0.0
     peak_local_strain: float = 0.0
@@ -74,7 +77,8 @@ CSV_FIELDS = [
     "grip_force", "ctrl_setpoint",
     "volume_loss", "mean_local_strain", "max_local_strain", "strain_energy",
     "is_crushed", "in_contact",
-    "reached", "intact", "lifted", "held",
+    "reached", "intact", "lifted", "held", "placed", "stable", "released",
+    "object_speed", "object_bottom_height",
     "reward", "r_reach", "r_height", "r_force", "r_deform", "r_terminal",
 ]
 
@@ -140,6 +144,11 @@ class MetricsLogger:
             "intact": int(success_report.intact),
             "lifted": int(success_report.lifted),
             "held": int(success_report.held),
+            "placed": int(success_report.placed),
+            "stable": int(success_report.stable),
+            "released": int(success_report.released),
+            "object_speed": float(success_report.object_speed),
+            "object_bottom_height": float(success_report.bottom_height),
             "reward": float(reward),
             "r_reach": (reward_breakdown or {}).get("reach", 0.0),
             "r_height": (reward_breakdown or {}).get("height", 0.0),
@@ -158,6 +167,9 @@ class MetricsLogger:
         s.intact = bool(success_report.intact)
         s.lifted = bool(success_report.lifted)
         s.held = bool(success_report.held)
+        s.placed = bool(success_report.placed)
+        s.stable = bool(success_report.stable)
+        s.released = bool(success_report.released)
         s.peak_force = max(s.peak_force, float(contact_force))
         s.peak_volume_loss = max(s.peak_volume_loss, compression.get("volume_loss", 0.0))
         s.peak_local_strain = max(s.peak_local_strain, compression.get("max_local_strain", 0.0))
@@ -204,6 +216,9 @@ def aggregate_summaries(json_paths: List[str]) -> Dict[str, Any]:
             "intact_rate": np.mean([r["intact"] for r in items]),
             "lifted_rate": np.mean([r["lifted"] for r in items]),
             "held_rate": np.mean([r["held"] for r in items]),
+            "placed_rate": np.mean([r.get("placed", False) for r in items]),
+            "stable_rate": np.mean([r.get("stable", False) for r in items]),
+            "released_rate": np.mean([r.get("released", False) for r in items]),
             "mean_peak_force": float(np.mean([r["peak_force"] for r in items])),
             "mean_peak_local_strain": float(np.mean([r["peak_local_strain"] for r in items])),
             "mean_peak_volume_loss": float(np.mean([r["peak_volume_loss"] for r in items])),
