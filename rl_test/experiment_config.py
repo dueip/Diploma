@@ -74,9 +74,11 @@ class ExperimentConfig:
     # --- grasp pose selection ---
     grasp_planner: str = "pca"         # 'pca' (PCA-heuristic) | 'top' (legacy argmax-z)
     hover_offset_z: float = -0.01      # vertical offset above object centroid (m)
+    grasp_z_offset: Optional[float] = None
+    # Override asset.finger_offset_above_centroid for the scripted pre-grasp.
 
     # --- RL action space (for diagnostic / curriculum use) ---
-    action_mode: str = "full"          # 'full' | 'lift' | 'force_only'
+    action_mode: str = "full"          # 'full' | 'lift' | 'lift_learn_force' | 'lift_xy_force' | 'lift_fixed_force' | 'force_only'
     debug_print_reward_every: int = 0  # 0 = off; e.g. 50 prints every 50 env-steps
 
     # --- success criterion ---
@@ -105,10 +107,12 @@ class ExperimentConfig:
 
     # --- reward weights (only used in RL training; ignored in baseline) ---
     reach_weight: float = 1.0
-    height_bonus: float = 0.5
-    alpha_force: float = 0.5
-    beta_deform: float = 10.0
-    crush_penalty: float = -50.0
+    height_bonus: float = 80.0
+    lift_speed_bonus: float = 25.0
+    lift_speed_cap: float = 0.0
+    alpha_force: float = 0.05
+    beta_deform: float = 5.0
+    crush_penalty: float = -5000.0
     success_bonus: float = 50.0
 
     # ----------------------------------------------------------------------

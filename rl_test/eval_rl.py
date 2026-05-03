@@ -43,14 +43,24 @@ from experiment_config import ExperimentConfig, get_preset
 
 def _import_sb3():
     try:
-        from stable_baselines3 import PPO
+        from stable_baselines3 import PPO, SAC
     except ImportError as exc:
         raise SystemExit(
             "Stable-Baselines3 is required.\n"
             "    pip install 'stable-baselines3[extra]>=2.3'\n"
             f"({exc})"
         )
-    return PPO
+    return PPO, SAC
+
+
+def _resolve_algo(args) -> str:
+    if args.algo != "auto":
+        return args.algo
+    ck = os.path.abspath(args.checkpoint).lower()
+    run_dir = os.path.basename(os.path.dirname(os.path.dirname(ck)))
+    if "sac" in run_dir or os.path.basename(ck).startswith("sac"):
+        return "sac"
+    return "ppo"
 
 
 def _resolve_config(args) -> ExperimentConfig:
@@ -84,6 +94,20 @@ def _aggregate(rows):
         "held_rate": float(np.mean([r["held"] for r in rows])),
         "mean_peak_strain": float(np.mean([r["peak_strain"] for r in rows])),
         "mean_peak_force": float(np.mean([r["peak_force"] for r in rows])),
+        "mean_peak_target_force": float(np.mean([
+            r["peak_target_force"] for r in rows
+        ])),
+        "mean_peak_gripper_ctrl": float(np.mean([
+            r["peak_gripper_ctrl"] for r in rows
+        ])),
+        "mean_initial_height": float(np.mean([r["initial_height"] for r in rows])),
+        "mean_peak_height": float(np.mean([r["peak_height"] for r in rows])),
+        "mean_final_height": float(np.mean([r["final_height"] for r in rows])),
+        "mean_lift_delta": float(np.mean([r["lift_delta"] for r in rows])),
+        "mean_peak_lift_speed": float(np.mean([
+            r["peak_lift_speed"] for r in rows
+        ])),
+        "mean_lift_speed": float(np.mean([r["mean_lift_speed"] for r in rows])),
         "mean_episode_reward": float(np.mean([r["total_reward"] for r in rows])),
         "mean_episode_length": float(np.mean([r["length"] for r in rows])),
     }
@@ -97,6 +121,8 @@ def main():
                         "if absent.")
     p.add_argument("--preset", default=None,
                    help="Fallback preset if no config is found.")
+    p.add_argument("--algo", choices=["auto", "ppo", "sac"], default="auto",
+                   help="Checkpoint algorithm. Auto-detects SAC from run path.")
     p.add_argument("--episodes", type=int, default=10)
     p.add_argument("--headless", action="store_true")
     p.add_argument("--deterministic", action="store_true",
@@ -111,8 +137,9 @@ def main():
                    help="Override sensor mode.")
     args = p.parse_args()
 
-    PPO = _import_sb3()
+    PPO, SAC = _import_sb3()
     exp = _resolve_config(args)
+    algo = _resolve_algo(args)
     if args.asset:
         exp.asset_key = args.asset
     if args.sensor_mode:
@@ -126,11 +153,13 @@ def main():
     print(f"[eval] checkpoint = {args.checkpoint}")
     print(f"[eval] asset      = {exp.asset_key}")
     print(f"[eval] sensor     = {exp.sensor_mode}")
+    print(f"[eval] algorithm  = {algo.upper()}")
     print(f"[eval] out_dir    = {out_dir}")
 
     from dom_env import env_from_experiment_config
     env = env_from_experiment_config(exp, render=not args.headless)
-    model = PPO.load(args.checkpoint, env=env)
+    model_cls = SAC if algo == "sac" else PPO
+    model = model_cls.load(args.checkpoint, env=env)
 
     rows = []
     for ep in range(args.episodes):
@@ -139,6 +168,14 @@ def main():
         total_reward = 0.0
         peak_strain = 0.0
         peak_force = 0.0
+        peak_target_force = 0.0
+        peak_gripper_ctrl = 0.0
+        peak_lift_speed = 0.0
+        lift_speed_sum = 0.0
+        initial_height = float(info.get("initial_object_height",
+                                        info.get("object_height", 0.0)))
+        peak_height = float(info.get("peak_object_height", initial_height))
+        height_sum = 0.0
         length = 0
         last_info = info
         while not (terminated or truncated):
@@ -147,6 +184,19 @@ def main():
             total_reward += float(r)
             peak_strain = max(peak_strain, float(info.get("max_local_strain", 0.0)))
             peak_force = max(peak_force, float(info.get("force", 0.0)))
+            peak_target_force = max(
+                peak_target_force, float(info.get("target_force", 0.0))
+            )
+            peak_gripper_ctrl = max(
+                peak_gripper_ctrl, abs(float(info.get("gripper_ctrl", 0.0)))
+            )
+            lift_speed = max(0.0, float(info.get("object_lift_speed", 0.0)))
+            peak_lift_speed = max(peak_lift_speed, lift_speed)
+            lift_speed_sum += lift_speed
+            cur_height = float(info.get("object_height", 0.0))
+            peak_height = max(peak_height, float(info.get("peak_object_height",
+                                                          cur_height)))
+            height_sum += cur_height
             length += 1
             last_info = info
             if not args.headless:
@@ -163,13 +213,27 @@ def main():
             "held": int(last_info.get("held", False)),
             "peak_strain": peak_strain,
             "peak_force": peak_force,
+            "peak_target_force": peak_target_force,
+            "peak_gripper_ctrl": peak_gripper_ctrl,
+            "initial_height": initial_height,
+            "peak_height": peak_height,
+            "mean_height": height_sum / max(length, 1),
+            "final_height": float(last_info.get("object_height", 0.0)),
+            "lift_delta": float(last_info.get(
+                "lift_delta", peak_height - initial_height
+            )),
+            "peak_lift_speed": peak_lift_speed,
+            "mean_lift_speed": lift_speed_sum / max(length, 1),
             "total_reward": total_reward,
             "length": length,
         }
         rows.append(row)
         print(f"  ep {ep:>3d}: success={row['success']}  "
               f"R={row['total_reward']:+.2f}  "
+              f"F={row['peak_force']:.1f}/{row['peak_target_force']:.1f}N  "
               f"peak_strain={row['peak_strain']:.3f}  "
+              f"lift_delta={row['lift_delta']:.3f}  "
+              f"v_up={row['peak_lift_speed']:.3f}m/s  "
               f"len={row['length']}")
 
     env.close()
@@ -194,6 +258,13 @@ def main():
           f"{summary['intact_rate']:.2%}")
     print(f"[eval] mean peak strain  : {summary['mean_peak_strain']:.3f}")
     print(f"[eval] mean peak force   : {summary['mean_peak_force']:.2f} N")
+    print(f"[eval] mean target force : "
+          f"{summary['mean_peak_target_force']:.2f} N")
+    print(f"[eval] mean grip ctrl    : "
+          f"{summary['mean_peak_gripper_ctrl']:.3f}")
+    print(f"[eval] mean peak height  : {summary['mean_peak_height']:.3f} m")
+    print(f"[eval] mean lift delta   : {summary['mean_lift_delta']:.3f} m")
+    print(f"[eval] mean lift speed   : {summary['mean_lift_speed']:.3f} m/s")
     print(f"[eval] {csv_path}")
     print(f"[eval] {summary_path}")
 

@@ -122,7 +122,7 @@ def test_reward_oversqueeze():
     r2, _, br2 = compute_reward(
         object_xyz=np.array([0.4, 0.4, 0.5]),
         target_xyz=np.array([0.5, 0.5, 0.5]),
-        contact_force=12.0,               # well over threshold
+        contact_force=55.0,               # well over threshold
         compression={"max_local_strain": 0.05, "is_crushed": False},
         success=fake_success_report(),
     )
@@ -141,7 +141,7 @@ def test_reward_crush_terminates():
         success=fake_success_report(intact=False),
     )
     assert done is True
-    assert r == -50.0
+    assert r == -5000.0
     print(f"  crush          reward={r:+.3f}  done={done}  ✓")
 
 
