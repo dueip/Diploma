@@ -131,15 +131,7 @@ def _make_success_logger(csv_path: str):
             self._w.writerow([
                 "step", "ep_success", "ep_reached", "ep_intact",
                 "ep_lifted", "ep_held", "ep_peak_strain",
-                "ep_peak_volume_loss", "ep_peak_strain_energy",
-                "ep_initial_height", "ep_peak_height", "ep_mean_height",
-                "ep_final_height", "ep_lift_delta", "ep_dist_to_target_xy",
-                "ep_grasp_z_offset", "ep_finger_center_rel_z",
-                "ep_mean_finger_center_rel_z",
-                "ep_peak_lift_speed", "ep_mean_lift_speed",
-                "ep_peak_force", "ep_peak_target_force",
-                "ep_mean_target_force", "ep_peak_gripper_ctrl",
-                "ep_mean_gripper_ctrl", "ep_reward",
+                "ep_peak_force", "ep_reward",
             ])
 
         def _on_step(self) -> bool:
@@ -156,24 +148,7 @@ def _make_success_logger(csv_path: str):
                     int(info.get("lifted", False)),
                     int(info.get("held", False)),
                     float(info.get("max_local_strain", 0.0)),
-                    float(info.get("volume_loss", 0.0)),
-                    float(info.get("strain_energy", 0.0)),
-                    float(info.get("initial_object_height", 0.0)),
-                    float(info.get("peak_object_height", 0.0)),
-                    float(info.get("mean_object_height", 0.0)),
-                    float(info.get("object_height", 0.0)),
-                    float(info.get("lift_delta", 0.0)),
-                    float(info.get("dist_to_target_xy", 0.0)),
-                    float(info.get("grasp_z_offset", 0.0)),
-                    float(info.get("finger_center_rel_z", 0.0)),
-                    float(info.get("mean_finger_center_rel_z", 0.0)),
-                    float(info.get("peak_object_lift_speed", 0.0)),
-                    float(info.get("mean_object_lift_speed", 0.0)),
-                    float(info.get("peak_force", info.get("force", 0.0))),
-                    float(info.get("peak_target_force", 0.0)),
-                    float(info.get("mean_target_force", 0.0)),
-                    float(info.get("peak_gripper_ctrl", 0.0)),
-                    float(info.get("mean_gripper_ctrl", 0.0)),
+                    float(info.get("force", 0.0)),
                     float(ep["r"]),
                 ])
                 self._fh.flush()
@@ -201,30 +176,14 @@ def main():
     p.add_argument("--asset", type=str, default=None)
     p.add_argument("--sensor-mode", choices=["touch", "contact", "auto"], default=None)
     p.add_argument("--randomize", action="store_true", default=None)
-    p.add_argument("--action-mode",
-                   choices=[
-                       "full", "lift", "lift_learn_force",
-                       "grasp_height_lift_force", "lift_xy_force",
-                       "lift_fixed_force", "force_only",
-                   ],
-                   default=None,
+    p.add_argument("--action-mode", choices=["full", "lift", "force_only"], default=None,
                    help="RL action space.  'full' (4D) is the default; 'lift' "
                         "(2D — Δz + force) is recommended for diagnosing "
-                        "non-learning runs; 'lift_learn_force' adds the "
-                        "fixed-force lift curriculum while learning force; "
-                        "'grasp_height_lift_force' learns the scripted grasp "
-                        "height before lifting; "
-                        "'lift_xy_force' additionally unlocks XY transport "
-                        "after lift; "
-                        "'lift_fixed_force' (1D) tests vertical lift with "
-                        "fixed asset force; 'force_only' (1D) is the "
-                        "smallest sanity-check space.")
+                        "non-learning runs; 'force_only' (1D) is the smallest "
+                        "sanity-check space.")
     p.add_argument("--debug-reward", type=int, default=0,
                    help="Print reward breakdown every N env-steps (default 0 = off). "
                         "Use to verify which component dominates the signal.")
-    p.add_argument("--grasp-z-offset", type=float, default=None,
-                   help="Override scripted grasp height relative to object centroid. "
-                        "Try 0.0, -0.005, or -0.01 for lower wrap-around grips.")
     p.add_argument("--algo", choices=["ppo", "sac"], default="ppo",
                    help="RL algorithm.  PPO is on-policy and stable; SAC is "
                         "off-policy and more sample-efficient (used in SoftGym "
@@ -279,8 +238,6 @@ def main():
         exp.action_mode = args.action_mode
     if args.debug_reward > 0:
         exp.debug_print_reward_every = args.debug_reward
-    if args.grasp_z_offset is not None:
-        exp.grasp_z_offset = args.grasp_z_offset
     exp.controller = "rl"  # paper trail — this is an RL run
     exp.seed = args.seed
 
