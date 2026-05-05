@@ -479,7 +479,7 @@ def build_gripper(cfg: ExperimentConfig, physics_dt: float):
     if cfg.controller == "force":
         if cfg.target_force > 55.0:
             print(f"[warn] target_force={cfg.target_force:.1f}N is unsafe for "
-                  "the chips scripted placement controller; clamping to 55N.")
+                  "the scripted placement controller; clamping to 55N.")
             cfg.target_force = 55.0
         params = ForceGripParams(
             target_force=cfg.target_force,

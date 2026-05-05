@@ -121,17 +121,17 @@ class EnvConfig:
 
     # action scaling
     max_ee_step: float = 0.01           # m per env-step (10 mm — small)
-    force_min: float = 25.0            # N — minimum target force RL can pick
-    force_max: float = 60.0             # N — maximum
-    hard_force_limit: float = 120.0     # measured N; treat spikes above this as crush
+    force_min: float = 5.0             # N — minimum target force RL can pick
+    force_max: float = 50.0            # N — maximum
+    hard_force_limit: float = 100.0    # measured N; treat spikes above this as crush
 
-    lift_contact_threshold: float = 20.0  # N - force needed before lift bias
+    lift_contact_threshold: float = 5.0   # N - force needed before lift bias
     lift_min_up_fraction: float = 0.50    # min upward dz after contact
     lift_fixed_settle_steps: int = 20      # env steps to close before lifting
     lift_fixed_min_up_fraction: float = 0.75
     lift_fixed_step_scale: float = 2.00
-    transport_lift_threshold: float = 0.04
-    transport_contact_threshold: float = 20.0
+    transport_lift_threshold: float = 0.30
+    transport_contact_threshold: float = 5.0
     transport_xy_step_scale: float = 0.35
     transport_xy_target_bias: float = 1.00
     transport_timeout_penalty: float = 5000.0
@@ -386,6 +386,12 @@ class PandaDeformableEnv(gym.Env):
         if self.cfg.action_mode != "grasp_height_lift_force":
             self._scripted_approach()
             self._scripted_approach_done = True
+            # Boost IK gain for the RL phase.  The approach used gain≈0.0077
+            # (slow convergence over 600 substeps).  At that gain a 1 cm EE
+            # delta produces only ~0.4 mm of real motion per env-step, making
+            # the entire action space effectively dead.  0.5 achieves ~94% of
+            # the commanded delta within the 5-substep window.
+            self.ik_task.gain = 0.5
 
         self._env_step = 0
         ee_pos = self.data.site_xpos[self.ee_site_id].copy()
@@ -403,6 +409,7 @@ class PandaDeformableEnv(gym.Env):
         self._peak_gripper_ctrl = 0.0
         self._sum_gripper_ctrl = 0.0
         self._sum_finger_center_rel_z = 0.0
+        self._transport_active = False
         return self._build_observation(), self._info()
 
     def step(self, action: np.ndarray
@@ -425,6 +432,7 @@ class PandaDeformableEnv(gym.Env):
             )
             self._scripted_approach(grasp_z_offset=self._episode_grasp_z_offset)
             self._scripted_approach_done = True
+            self.ik_task.gain = 0.5  # same boost as the non-deferred path
 
             ee_pos = self.data.site_xpos[self.ee_site_id].copy()
             obj_pos = self._object_centroid()
@@ -497,7 +505,14 @@ class PandaDeformableEnv(gym.Env):
                     measured_before_action.total_force
                     >= self.cfg.transport_contact_threshold
                 )
+                # Hysteresis: activate at threshold, deactivate only when well below
+                # (0.75×threshold). Without this the bag oscillates in/out of
+                # transport mode every step, giving only 1-2 steps of XY movement.
                 if lift_delta_now >= self.cfg.transport_lift_threshold and has_transport_grip:
+                    self._transport_active = True
+                elif lift_delta_now < self.cfg.transport_lift_threshold * 0.75 or not has_transport_grip:
+                    self._transport_active = False
+                if self._transport_active:
                     obj_xy = self._object_centroid()[:2]
                     target_xy = np.asarray(self.cfg.target_xyz, dtype=np.float64)[:2]
                     to_target = target_xy - obj_xy

@@ -114,8 +114,8 @@ class ExperimentConfig:
     lift_speed_bonus: float = 150.0
     lift_speed_cap: float = 0.0
     alpha_force: float = 0.05
-    beta_deform: float = 5.0
-    crush_penalty: float = -5000.0
+    beta_deform: float = 100.0
+    crush_penalty: float = -100000.0
     success_bonus: float = 50.0
 
     # ----------------------------------------------------------------------
@@ -190,7 +190,7 @@ def _preset_bread() -> ExperimentConfig:
     return ExperimentConfig(
         name="bread_force_3n",
         notes="Bread loaf at 3 N — different object class, same controller.",
-        asset_key="bread",
+        asset_key="apple",
         controller="force",
         target_force=3.5,
     )
@@ -250,6 +250,23 @@ def _preset_apple() -> ExperimentConfig:
         target_force=30.0,
     )
 
+def _preset_plush() -> ExperimentConfig:
+    return ExperimentConfig(
+        name="plush_force",
+        notes="Plush toy at 2.5 N — test on a different object class.",
+        asset_key="plush",
+        controller="force",
+        target_force=30.0,
+    )
+
+def _preset_banana_force() -> ExperimentConfig:
+    return ExperimentConfig(
+        name="banana_force",
+        notes="Banana at 3 N — elongated fragile-food test case.",
+        asset_key="banana",
+        controller="force",
+        target_force=3.0,
+    )
 
 PRESET_BUILDERS = {
     "default": _preset_default,
@@ -259,7 +276,9 @@ PRESET_BUILDERS = {
     "bread_force_3n": _preset_bread,
     "stress_test": _preset_stress,
     "sim_to_real_eval": _preset_sim_to_real,
-    "apple_force": _preset_apple
+    "apple_force": _preset_apple,
+    "plush_force": _preset_plush,
+    "banana_force": _preset_banana_force,
 }
 
 

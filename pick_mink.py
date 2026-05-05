@@ -4,7 +4,7 @@ import numpy as np
 import mink
 import time
 
-_XML = "mink/examples/franka_emika_panda/bread.xml"
+_XML = "mink/examples/franka_emika_panda/apple.xml"
 
 SLEEP_DT = 0.000001
 

@@ -110,7 +110,7 @@ SCENE_TEMPLATE = Template(r"""<mujoco model="dom_${asset_key}">
           <elasticity young="${young_modulus}" poisson="${poisson_ratio}"
                       damping="${damping}"/>
           <edge equality="true" damping="${damping}"/>
-          <contact internal="true" selfcollide="${self_collide}"
+          <contact internal="${internal_contact}" selfcollide="${self_collide}"
                    friction="${friction} 0.1 0.05"
                    condim="3" contype="1" margin="0.002" gap="0"/>
         </flexcomp>
@@ -261,6 +261,7 @@ def build_scene_xml(
         poisson_ratio=asset.poisson_ratio,
         damping=asset.damping,
         friction=asset.friction,
+        internal_contact=("true" if asset.self_collide else "false"),
         self_collide=("bvh" if asset.self_collide else "none"),
         pos_x=asset.initial_pos[0],
         pos_y=asset.initial_pos[1],
