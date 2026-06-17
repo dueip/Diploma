@@ -27,3 +27,10 @@ fTetWild/
 
 # MuJoCo compiled cache
 *.mjb
+
+generated_scenes/
+
+runs/
+
+
+.tmp/
